@@ -24,3 +24,10 @@
 __pycache__/
 *.pyc
 *.pyo
+
+# Local Blender exports & agent scratch/memory files
+blender_exports/
+*.blend
+*.blend1
+*.mtl
+GEMINI.md

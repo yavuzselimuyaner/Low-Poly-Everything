@@ -3,7 +3,10 @@ PS1 Low-Poly 3D Studio - Native Desktop Application (PySide6)
 Reconstructs photos into authentic 1998 PlayStation 1 3D character meshes and pre-rendered 2D backdrops.
 """
 
+import glob
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -39,7 +42,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ps1_3d_engine import PRESETS, PS13DEngine, PS1Config, ensure_rgb_uint8, process_image_array
+from ps1_3d_engine import (
+    PRESETS,
+    PS13DEngine,
+    PS1Config,
+    copy_ps1_obj_bundle,
+    ensure_rgb_uint8,
+    process_image_array,
+    run_blender_ps1_pipeline,
+)
 
 
 def np_to_qpixmap(rgb: np.ndarray) -> QPixmap:
@@ -572,10 +583,15 @@ class PS1DesktopApp(QMainWindow):
         self.btn_save_png.clicked.connect(self._on_save_png)
         bottom_bar.addWidget(self.btn_save_png)
 
-        self.btn_save_obj = QPushButton("Export 3D Mesh (.OBJ)")
+        self.btn_save_obj = QPushButton("Export 3D Bundle (.OBJ + VRAM)")
         self.btn_save_obj.setEnabled(False)
         self.btn_save_obj.clicked.connect(self._on_save_obj)
         bottom_bar.addWidget(self.btn_save_obj)
+
+        self.btn_open_blender = QPushButton("Open in Blender (PS1 3D)")
+        self.btn_open_blender.setEnabled(False)
+        self.btn_open_blender.clicked.connect(self._on_open_blender)
+        bottom_bar.addWidget(self.btn_open_blender)
 
         right_layout.addLayout(bottom_bar)
         splitter.addWidget(right_widget)
@@ -691,6 +707,7 @@ class PS1DesktopApp(QMainWindow):
         self.btn_render.setEnabled(False)
         self.btn_save_png.setEnabled(False)
         self.btn_save_obj.setEnabled(False)
+        self.btn_open_blender.setEnabled(False)
         self.progress_bar.setValue(10)
 
         temp_dir = os.path.join(tempfile.gettempdir(), "ps1_desktop_exports")
@@ -739,7 +756,9 @@ class PS1DesktopApp(QMainWindow):
 
         self.btn_render.setEnabled(True)
         self.btn_save_png.setEnabled(True)
-        self.btn_save_obj.setEnabled(bool(obj_path and os.path.exists(obj_path)))
+        has_obj = bool(obj_path and os.path.exists(obj_path))
+        self.btn_save_obj.setEnabled(has_obj)
+        self.btn_open_blender.setEnabled(has_obj)
 
     def _on_worker_error(self, err_msg: str):
         self.lbl_status.setText("Rendering failed.")
@@ -767,16 +786,26 @@ class PS1DesktopApp(QMainWindow):
         if not self.current_obj_path or not os.path.exists(self.current_obj_path):
             QMessageBox.warning(self, "No OBJ", "No 3D OBJ mesh file has been generated.")
             return
+        start_dir = getattr(self, "last_directory", None) or os.path.dirname(os.path.abspath(__file__))
         save_path, _ = QFileDialog.getSaveFileName(
             self,
-            "Export 3D Mesh File",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps1_mesh.obj"),
+            "Export Volumetric PS1 3D Mesh Bundle (.OBJ + .MTL + VRAM PNG)",
+            os.path.join(start_dir, "ps1_character.obj"),
             "Wavefront OBJ (*.obj);;All Files (*)",
         )
         if save_path:
-            import shutil
-            shutil.copy2(self.current_obj_path, save_path)
-            self.lbl_status.setText(f"Exported 3D mesh to: {os.path.basename(save_path)}")
+            info = copy_ps1_obj_bundle(self.current_obj_path, save_path)
+            self.lbl_status.setText(f"Exported PS1 3D bundle (.obj + .mtl + _vram.png) to: {os.path.basename(info['obj'])}")
+
+    def _on_open_blender(self):
+        if not self.current_obj_path or not os.path.exists(self.current_obj_path):
+            QMessageBox.warning(self, "No 3D Mesh", "Please reconstruct an image first.")
+            return
+        try:
+            blend_path = run_blender_ps1_pipeline(self.current_obj_path, open_gui=True)
+            self.lbl_status.setText(f"Launched Blender PS1 3D scene: {os.path.basename(blend_path)}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Blender Launch Error", f"Blender başlatılamadı:\n{exc}")
 
 
 def main():

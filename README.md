@@ -142,8 +142,11 @@ Process any photo directly from your terminal:
 # Basic run with the default authentic MGS1 preset
 python ps1_3d_engine.py foto2.jpg -o output.png
 
-# Custom settings: lower poly count, higher facet flatness, export 3D OBJ mesh
+# Custom settings: lower poly count, higher facet flatness, export volumetric 3D OBJ + VRAM bundle
 python ps1_3d_engine.py my_photo.jpg -o ps1_render.png --polys 350 --flatness 0.55 --obj character.obj
+
+# Reconstruct and open directly in Blender with authentic PS1 VRAM Shader + live GTE Vertex Wobble
+python ps1_3d_engine.py foto2.jpg -o ps1_render.png --preset mgs1 --blender
 ```
 
 ---

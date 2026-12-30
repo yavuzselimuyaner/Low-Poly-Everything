@@ -1339,6 +1339,197 @@ class PS13DEngine:
         return upscaled
 
     @staticmethod
+    def build_ps1_vram_atlas(
+        ps1_tex_rgb: np.ndarray,
+        poly_mask: Optional[np.ndarray],
+        faces: List[FaceRegion],
+        cfg: PS1Config,
+    ) -> np.ndarray:
+        """
+        Builds a 2-page PS1 VRAM Texture Atlas [Front Page | Back Page] with:
+          - Outward foreground color bleeding so silhouette UVs never sample background wall pixels
+          - Synthesized rear character page (replaces front facial skin & V-neck skin with hair/bandana & collar cloth)
+          - Skin-cluster fallback when a character wears a bandana/helmet or tilts their head past frontal Haar cascades
+          - Authentic 4x4 Bayer ordered dithering + 15-bit RGB555 quantization (without screen-space scanlines)
+        """
+        h, w = ps1_tex_rgb.shape[:2]
+        front_bgr = cv2.cvtColor(ps1_tex_rgb, cv2.COLOR_RGB2BGR)
+
+        if poly_mask is not None and np.any(poly_mask == 0) and np.any(poly_mask > 0):
+            erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            inner_fg = cv2.erode(poly_mask, erode_k)
+            if not np.any(inner_fg > 0):
+                inner_fg = poly_mask
+            outside_u8 = np.where(inner_fg > 0, 0, 255).astype(np.uint8)
+            front_bgr = cv2.inpaint(front_bgr, outside_u8, inpaintRadius=9, flags=cv2.INPAINT_TELEA)
+
+        front_bled = cv2.cvtColor(front_bgr, cv2.COLOR_BGR2RGB)
+        back_page = front_bled.copy()
+
+        # Smooth out front torso collar/zipper details slightly on the rear page
+        back_blur = cv2.cvtColor(
+            cv2.bilateralFilter(cv2.cvtColor(back_page, cv2.COLOR_RGB2BGR), d=7, sigmaColor=45, sigmaSpace=18),
+            cv2.COLOR_BGR2RGB,
+        )
+        back_page = np.clip(0.30 * back_page.astype(np.float32) + 0.70 * back_blur.astype(np.float32), 0, 255).astype(
+            np.uint8
+        )
+
+        # Build list of valid head regions: filter out false bottom-corner logo hits (e.g. yellow watermarks)
+        ycrcb = cv2.cvtColor(front_bled, cv2.COLOR_RGB2YCrCb)
+        skin_mask = (
+            (ycrcb[:, :, 0] >= 45)
+            & (ycrcb[:, :, 1] >= 134)
+            & (ycrcb[:, :, 1] <= 180)
+            & (ycrcb[:, :, 2] >= 75)
+            & (ycrcb[:, :, 2] <= 129)
+        )
+        if poly_mask is not None:
+            skin_mask &= poly_mask > 0
+
+        head_targets: List[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = []
+        for face in faces:
+            fx, fy, fw, fh = [int(round(v)) for v in face.box]
+            fx1, fy1 = max(0, fx), max(0, fy)
+            fx2, fy2 = min(w, fx + fw), min(h, fy + fh)
+            if fx2 <= fx1 + 4 or fy2 <= fy1 + 4:
+                continue
+            # Reject extreme bottom-corner non-skin watermark false positives
+            skin_ratio = float(np.mean(skin_mask[fy1:fy2, fx1:fx2]))
+            is_bottom_corner = (fy1 > h * 0.62) and (fx2 < w * 0.28 or fx1 > w * 0.72)
+            if is_bottom_corner and skin_ratio < 0.12:
+                continue
+            head_targets.append(((fx1, fy1, fx2 - fx1, fy2 - fy1), face.head_box))
+
+        # Fallback: if Haar missed a tilted/bandana head (e.g. tactical action poses), locate upper-body skin cluster
+        if not head_targets:
+            upper_skin = skin_mask.copy()
+            upper_skin[int(h * 0.68) :, :] = False
+            skin_u8 = upper_skin.astype(np.uint8) * 255
+            skin_u8 = cv2.morphologyEx(
+                skin_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            )
+            cnts, _ = cv2.findContours(skin_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts:
+                best_c = max(cnts, key=cv2.contourArea)
+                if cv2.contourArea(best_c) >= max(36.0, 0.004 * h * w):
+                    sx, sy, sw, sh = cv2.boundingRect(best_c)
+                    hx1 = max(0, int(round(sx - sw * 0.35)))
+                    hy1 = max(0, int(round(sy - sh * 0.65)))
+                    hx2 = min(w, int(round(sx + sw * 1.35)))
+                    hy2 = min(h, int(round(sy + sh * 1.25)))
+                    head_targets.append(((sx, sy, sw, sh), (hx1, hy1, hx2, hy2)))
+
+        rng = np.random.default_rng(cfg.seed + 101)
+
+        def _make_chunky_ps1_patch(pool_pixels: np.ndarray, ph: int, pw: int, low_p: float = 24.0, high_p: float = 74.0) -> np.ndarray:
+            med = np.median(pool_pixels, axis=0)
+            dark = np.percentile(pool_pixels, low_p, axis=0)
+            light = np.percentile(pool_pixels, high_p, axis=0)
+            gh, gw = max(6, ph // 4), max(6, pw // 4)
+            noise = rng.uniform(0.0, 1.0, size=(gh, gw)).astype(np.float32)
+            yy_g, xx_g = np.mgrid[0:gh, 0:gw].astype(np.float32)
+            dome_s = 1.0 - 0.30 * (((xx_g / max(1.0, gw - 1)) - 0.5) * 2.0) ** 2 - 0.20 * (
+                yy_g / max(1.0, gh - 1)
+            )
+            mix_t = np.clip(0.58 * dome_s + 0.42 * noise, 0.0, 1.0)[:, :, None]
+            coarse = np.where(
+                mix_t < 0.38,
+                dark[None, None, :],
+                np.where(mix_t < 0.78, med[None, None, :], light[None, None, :]),
+            ).astype(np.uint8)
+            return cv2.resize(coarse, (pw, ph), interpolation=cv2.INTER_NEAREST)
+
+        for (fx, fy, fw, fh), (hx1, hy1, hx2, hy2) in head_targets:
+            hx1, hy1 = max(0, hx1), max(0, hy1)
+            hx2, hy2 = min(w, hx2), min(h, hy2)
+            if (hx2 - hx1) < 8 or (hy2 - hy1) < 8:
+                continue
+
+            head_patch = front_bled[hy1:hy2, hx1:hx2]
+            hh_p, hw_p = head_patch.shape[:2]
+
+            # 1. Replace rear neck / V-neck chest skin below chin strictly with inside-silhouette torso cloth!
+            cy_neck1 = max(0, int(round(fy + fh * 0.72)))
+            cy_neck2 = min(h, int(round(fy + fh * 1.80)))
+            cx_neck1 = max(0, int(round(fx - fw * 0.65)))
+            cx_neck2 = min(w, int(round(fx + fw * 1.65)))
+            if cy_neck2 > cy_neck1 + 4 and cx_neck2 > cx_neck1 + 4:
+                torso_band = front_bled[cy_neck1:cy_neck2, cx_neck1:cx_neck2]
+                torso_skin = skin_mask[cy_neck1:cy_neck2, cx_neck1:cx_neck2]
+                if poly_mask is not None:
+                    torso_fg = poly_mask[cy_neck1:cy_neck2, cx_neck1:cx_neck2] > 0
+                else:
+                    torso_fg = np.ones_like(torso_skin, dtype=bool)
+                cloth_pixels = torso_band[torso_fg & (~torso_skin)].reshape(-1, 3).astype(np.float32)
+                if len(cloth_pixels) >= 12:
+                    cloth_tex = _make_chunky_ps1_patch(
+                        cloth_pixels, cy_neck2 - cy_neck1, cx_neck2 - cx_neck1, low_p=34.0, high_p=62.0
+                    )
+                    neck_mask = np.zeros((h, w), dtype=np.float32)
+                    ncx = int(round(fx + fw * 0.5))
+                    ncy = int(round(fy + fh * 1.12))
+                    nrx = max(4, int(round(fw * 0.56)))
+                    nry = max(4, int(round(fh * 0.48)))
+                    cv2.ellipse(neck_mask, (ncx, ncy), (nrx, nry), 0, 0, 360, 1.0, -1)
+                    neck_mask = cv2.GaussianBlur(neck_mask, (0, 0), sigmaX=max(2.0, fw * 0.08))
+                    nm_crop = np.clip(neck_mask[cy_neck1:cy_neck2, cx_neck1:cx_neck2, None], 0.0, 1.0)
+                    cur_nb = back_page[cy_neck1:cy_neck2, cx_neck1:cx_neck2].astype(np.float32)
+                    back_page[cy_neck1:cy_neck2, cx_neck1:cx_neck2] = np.clip(
+                        cur_nb * (1.0 - nm_crop) + cloth_tex.astype(np.float32) * nm_crop, 0, 255
+                    ).astype(np.uint8)
+
+            # 2. Replace rear head/face oval (including ears & jawline) with hair/bandana palette from crown
+            crown_h = max(3, int(round(hh_p * 0.28)))
+            side_w = max(2, int(round(hw_p * 0.16)))
+            head_skin = skin_mask[hy1:hy2, hx1:hx2]
+            crown_patch = head_patch[:crown_h, :]
+            crown_non_skin = crown_patch[~head_skin[:crown_h, :]].reshape(-1, 3).astype(np.float32)
+            if len(crown_non_skin) >= 10:
+                hair_candidates = crown_non_skin
+            else:
+                samples = [
+                    head_patch[:crown_h, :].reshape(-1, 3),
+                    head_patch[:, :side_w].reshape(-1, 3),
+                    head_patch[:, -side_w:].reshape(-1, 3),
+                ]
+                hair_candidates = np.vstack(samples).astype(np.float32)
+
+            luma = 0.299 * hair_candidates[:, 0] + 0.587 * hair_candidates[:, 1] + 0.114 * hair_candidates[:, 2]
+            cutoff = np.percentile(luma, 55.0)
+            dark_hair = hair_candidates[luma <= cutoff]
+            base_pool = dark_hair if len(dark_hair) >= 8 else hair_candidates
+            hair_tex = _make_chunky_ps1_patch(base_pool, hh_p, hw_p)
+
+            mask_back_face = np.zeros((h, w), dtype=np.float32)
+            cx = int(round(fx + fw * 0.5))
+            cy = int(round(fy + fh * 0.44))
+            rx = max(4, int(round(fw * 0.78)))
+            ry = max(4, int(round(fh * 0.80)))
+            cv2.ellipse(mask_back_face, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
+            mask_back_face = np.maximum(mask_back_face, skin_mask.astype(np.float32))
+            mask_back_face = cv2.GaussianBlur(mask_back_face, (0, 0), sigmaX=max(1.8, fw * 0.06))
+            m_crop = np.clip(mask_back_face[hy1:hy2, hx1:hx2, None], 0.0, 1.0)
+
+            cur_back = back_page[hy1:hy2, hx1:hx2].astype(np.float32)
+            back_page[hy1:hy2, hx1:hx2] = np.clip(
+                cur_back * (1.0 - m_crop) + hair_tex.astype(np.float32) * m_crop, 0, 255
+            ).astype(np.uint8)
+
+        # Subtle rear ambient occlusion darkening
+        back_page = np.clip(back_page.astype(np.float32) * 0.86, 0, 255).astype(np.uint8)
+
+        atlas_raw = np.concatenate([front_bled, back_page], axis=1)
+
+        # Hardware 4x4 Bayer dithering + 15-bit RGB555 quantization without CRT scanlines
+        ah, aw = atlas_raw.shape[:2]
+        bayer = np.tile(PS1_BAYER_4X4, (ah // 4 + 1, aw // 4 + 1))[:ah, :aw, None]
+        dithered = np.clip(atlas_raw.astype(np.float32) + bayer * (cfg.dither_strength * 0.70), 0.0, 255.0)
+        levels_5bit = np.clip(np.round(dithered * 31.0 / 255.0), 0.0, 31.0)
+        atlas_rgb555 = np.round(levels_5bit * (255.0 / 31.0)).astype(np.uint8)
+        return atlas_rgb555
+
+    @staticmethod
     def export_obj(
         filename: str,
         vertices: np.ndarray,
@@ -1346,22 +1537,204 @@ class PS13DEngine:
         img_w: int,
         img_h: int,
         depth_scale: float,
-    ) -> None:
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write("# PS1 Low-Poly 3D Mesh\n")
-            scale_norm = float(max(img_w, img_h))
-            for v in vertices:
-                vx = (v[0] - img_w * 0.5) / scale_norm
-                vy = -(v[1] - img_h * 0.5) / scale_norm
-                vz = (v[2] / max(1.0, depth_scale)) * 0.35
-                f.write(f"v {vx:.5f} {vy:.5f} {vz:.5f}\n")
-            for v in vertices:
-                u = np.clip(v[0] / float(max(1, img_w - 1)), 0.0, 1.0)
-                vt_v = np.clip(1.0 - (v[1] / float(max(1, img_h - 1))), 0.0, 1.0)
-                f.write(f"vt {u:.5f} {vt_v:.5f}\n")
-            for tri in triangles:
-                i1, i2, i3 = int(tri[0]) + 1, int(tri[1]) + 1, int(tri[2]) + 1
-                f.write(f"f {i1}/{i1} {i2}/{i2} {i3}/{i3}\n")
+        poly_mask: Optional[np.ndarray] = None,
+        depth_map: Optional[np.ndarray] = None,
+        vram_atlas_rgb: Optional[np.ndarray] = None,
+        backdrop_rgb: Optional[np.ndarray] = None,
+    ) -> dict:
+        """
+        Exports a watertight, volumetric 3D PS1 Low-Poly Mesh (.obj + .mtl + _vram.png + optional _backdrop.png):
+          - Computes distance directly from the mesh's anatomical silhouette boundary segments so front & back shells
+            taper smoothly to a crisp contour seam (zero wide flat cookie-cutter cliffs or 1D UV streaks on sides!)
+          - Preserves full torso volume along bottom bust-cut edges (closes base cleanly instead of pinching flat)
+          - Preserves coherent medial Z-spine depth (outstretched limbs/weapons stay forward in 3D space)
+          - Ensures consistent outward-pointing CCW normals across front, back, and seam facets
+        """
+        abs_obj = os.path.abspath(filename)
+        out_dir = os.path.dirname(abs_obj)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(abs_obj))[0]
+        mtl_name = f"{stem}.mtl"
+        tex_name = f"{stem}_vram.png"
+        backdrop_name = f"{stem}_backdrop.png"
+        mtl_path = os.path.join(out_dir, mtl_name)
+        tex_path = os.path.join(out_dir, tex_name)
+        backdrop_path = os.path.join(out_dir, backdrop_name)
+
+        has_dual_atlas = vram_atlas_rgb is not None
+        if vram_atlas_rgb is not None:
+            cv2.imwrite(tex_path, cv2.cvtColor(vram_atlas_rgb, cv2.COLOR_RGB2BGR))
+
+        if backdrop_rgb is not None:
+            bh, bw = backdrop_rgb.shape[:2]
+            bayer = np.tile(PS1_BAYER_4X4, (bh // 4 + 1, bw // 4 + 1))[:bh, :bw, None]
+            bd_dither = np.clip(backdrop_rgb.astype(np.float32) + bayer * 9.0, 0.0, 255.0)
+            bd_5bit = np.round(np.clip(np.round(bd_dither * 31.0 / 255.0), 0.0, 31.0) * (255.0 / 31.0)).astype(
+                np.uint8
+            )
+            cv2.imwrite(backdrop_path, cv2.cvtColor(bd_5bit, cv2.COLOR_RGB2BGR))
+
+        n_verts = len(vertices)
+        scale_norm = float(max(img_w, img_h))
+        vx = (vertices[:, 0] - img_w * 0.5) / scale_norm
+        vy = -(vertices[:, 1] - img_h * 0.5) / scale_norm
+
+        # 1. Orient every front triangle Counter-Clockwise (CCW -> +Z outward normal)
+        front_tris: List[Tuple[int, int, int]] = []
+        for tri in triangles:
+            i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+            area2 = (vx[i1] - vx[i0]) * (vy[i2] - vy[i0]) - (vy[i1] - vy[i0]) * (vx[i2] - vx[i0])
+            if area2 < 0.0:
+                i1, i2 = i2, i1
+            front_tris.append((i0, i1, i2))
+
+        # 2. Identify directed mesh boundary edges (edges whose reverse does not appear in front_tris)
+        directed_counts: Dict[Tuple[int, int], int] = {}
+        for i0, i1, i2 in front_tris:
+            for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+                directed_counts[(a, b)] = directed_counts.get((a, b), 0) + 1
+
+        boundary_edges: List[Tuple[int, int]] = []
+        for (a, b), cnt in directed_counts.items():
+            if cnt == 1 and directed_counts.get((b, a), 0) == 0:
+                boundary_edges.append((a, b))
+
+        # 3. Separate true anatomical silhouette edges from bottom image-crop bust base edges
+        #    so the character tapers cleanly to zero cliff at ears/shoulders/arms while keeping chest thickness at the bust base!
+        sil_canvas = np.full((img_h, img_w), 255, dtype=np.uint8)
+        crop_margin_bottom = float(img_h - 4.5)
+        anatomical_sil_verts = np.zeros(n_verts, dtype=bool)
+        has_sil_line = False
+        for a, b in boundary_edges:
+            pa, pb = vertices[a, :2], vertices[b, :2]
+            is_bottom_cut = (pa[1] >= crop_margin_bottom) and (pb[1] >= crop_margin_bottom)
+            if not is_bottom_cut:
+                p1 = (int(np.clip(round(pa[0]), 0, img_w - 1)), int(np.clip(round(pa[1]), 0, img_h - 1)))
+                p2 = (int(np.clip(round(pb[0]), 0, img_w - 1)), int(np.clip(round(pb[1]), 0, img_h - 1)))
+                cv2.line(sil_canvas, p1, p2, 0, thickness=1)
+                anatomical_sil_verts[a] = True
+                anatomical_sil_verts[b] = True
+                has_sil_line = True
+
+        ix = np.clip(np.round(vertices[:, 0]).astype(int), 0, img_w - 1)
+        iy = np.clip(np.round(vertices[:, 1]).astype(int), 0, img_h - 1)
+
+        if has_sil_line:
+            dist_map = cv2.distanceTransform(sil_canvas, cv2.DIST_L2, 5)
+            vert_dists = dist_map[iy, ix]
+            vert_dists[anatomical_sil_verts] = 0.0
+        else:
+            sil_canvas[0, :] = 0
+            sil_canvas[-1, :] = 0
+            sil_canvas[:, 0] = 0
+            sil_canvas[:, -1] = 0
+            dist_map = cv2.distanceTransform(sil_canvas, cv2.DIST_L2, 5)
+            vert_dists = dist_map[iy, ix]
+
+        pos_dists = vert_dists[vert_dists > 0]
+        ref_rad = float(np.percentile(pos_dists, 90.0)) if len(pos_dists) > 0 else float(min(img_w, img_h) * 0.22)
+        ref_rad = max(8.0, ref_rad)
+        dist_norm = np.clip(vert_dists / ref_rad, 0.0, 1.0)
+        # Smooth anatomical elliptical cross-section quantized to PS1 GTE steps (strictly 0.0 on anatomical silhouette!)
+        dome = np.round((dist_norm ** 0.56) * 24.0) / 24.0
+        dome[anatomical_sil_verts] = 0.0
+
+        z_norm = vertices[:, 2] / max(1.0, float(depth_scale))
+        z_med = float(np.median(z_norm))
+
+        if depth_map is not None:
+            sigma_spine = max(6.5, min(img_h, img_w) * 0.09)
+            broad_depth = cv2.GaussianBlur(depth_map.astype(np.float32), (0, 0), sigmaX=sigma_spine)
+            z_broad = broad_depth[iy, ix]
+            z_broad_med = float(np.median(z_broad))
+            z_spine = (z_broad - z_broad_med) * 0.15
+            z_detail = (z_norm - z_med - (z_broad - z_broad_med)) * 0.16
+        else:
+            z_spine = (z_norm - z_med) * 0.10
+            z_detail = (z_norm - z_med) * 0.12
+
+        # Center vertical origin
+        vy_center = 0.5 * (float(np.min(vy)) + float(np.max(vy))) if n_verts > 0 else 0.0
+        vy = vy - vy_center
+
+        # Minimal seam bevel (0.0025) on anatomical silhouette eliminates 1D horizontal UV cliffs while staying manifold!
+        vol_depth = 0.165
+        seam_eps = np.where(anatomical_sil_verts, 0.0025, 0.010)
+        half_thick = seam_eps + vol_depth * dome
+
+        vz_front = np.round((z_spine + half_thick + z_detail * dome) * 256.0) / 256.0
+        vz_back = np.round((z_spine - 0.88 * half_thick) * 256.0) / 256.0
+
+        # Write companion Wavefront .mtl referencing the PS1 VRAM atlas
+        with open(mtl_path, "w", encoding="utf-8") as mf:
+            mf.write("# PS1 1998 Hardware VRAM Material\n")
+            mf.write("newmtl PS1_VRAM_Mat\n")
+            mf.write("Ka 1.0000 1.0000 1.0000\n")
+            mf.write("Kd 1.0000 1.0000 1.0000\n")
+            mf.write("Ks 0.0000 0.0000 0.0000\n")
+            mf.write("Ns 1.0\n")
+            mf.write("d 1.0\n")
+            mf.write("illum 1\n")
+            if vram_atlas_rgb is not None:
+                mf.write(f"map_Kd {tex_name}\n")
+
+        with open(abs_obj, "w", encoding="utf-8") as f:
+            f.write("# PS1 Volumetric Low-Poly 3D Mesh (1998 Hardware Reconstruction)\n")
+            f.write(f"mtllib {mtl_name}\n")
+            f.write("o PS1_Character\n")
+            f.write("usemtl PS1_VRAM_Mat\n")
+            f.write("s off\n")
+
+            # Front shell vertices (1 .. N)
+            for i in range(n_verts):
+                f.write(f"v {vx[i]:.5f} {vy[i]:.5f} {vz_front[i]:.5f}\n")
+            # Back shell vertices (N+1 .. 2N)
+            for i in range(n_verts):
+                f.write(f"v {vx[i]:.5f} {vy[i]:.5f} {vz_back[i]:.5f}\n")
+
+            # UV coordinates: Front page [0..0.5], Back page [0.5..1.0] (or [0..1] if legacy single-page)
+            u_raw = np.clip(vertices[:, 0] / float(max(1, img_w - 1)), 0.0, 1.0)
+            v_raw = np.clip(1.0 - (vertices[:, 1] / float(max(1, img_h - 1))), 0.0, 1.0)
+            if has_dual_atlas:
+                for i in range(n_verts):
+                    uf = 0.002 + 0.496 * float(u_raw[i])
+                    f.write(f"vt {uf:.5f} {float(v_raw[i]):.5f}\n")
+                for i in range(n_verts):
+                    ub = 0.502 + 0.496 * float(u_raw[i])
+                    f.write(f"vt {ub:.5f} {float(v_raw[i]):.5f}\n")
+            else:
+                for i in range(n_verts):
+                    f.write(f"vt {float(u_raw[i]):.5f} {float(v_raw[i]):.5f}\n")
+                for i in range(n_verts):
+                    f.write(f"vt {float(u_raw[i]):.5f} {float(v_raw[i]):.5f}\n")
+
+            # 1. Front triangles (CCW, +Z normal)
+            for i0, i1, i2 in front_tris:
+                v0_i, v1_i, v2_i = i0 + 1, i1 + 1, i2 + 1
+                f.write(f"f {v0_i}/{v0_i} {v1_i}/{v1_i} {v2_i}/{v2_i}\n")
+
+            # 2. Back triangles (reversed winding -> -Z outward normal, mapped to Back UV page)
+            for i0, i1, i2 in front_tris:
+                b0_i, b1_i, b2_i = n_verts + i0 + 1, n_verts + i1 + 1, n_verts + i2 + 1
+                f.write(f"f {b0_i}/{b0_i} {b2_i}/{b2_i} {b1_i}/{b1_i}\n")
+
+            # 3. Silhouette bevel-rim triangles (outward normals, edge-locked front UVs to prevent atlas seam stretch)
+            for a, b in boundary_edges:
+                fa, fb = a + 1, b + 1
+                ba, bb = n_verts + a + 1, n_verts + b + 1
+                f.write(f"f {fa}/{fa} {ba}/{fa} {bb}/{fb}\n")
+                f.write(f"f {fa}/{fa} {bb}/{fb} {fb}/{fb}\n")
+
+        total_3d_tris = len(front_tris) * 2 + len(boundary_edges) * 2
+        return {
+            "obj_path": abs_obj,
+            "mtl_path": mtl_path,
+            "texture_path": tex_path if vram_atlas_rgb is not None else None,
+            "backdrop_path": backdrop_path if backdrop_rgb is not None else None,
+            "total_3d_vertices": n_verts * 2,
+            "total_3d_triangles": total_3d_tris,
+        }
 
 
 def process_image_array(
@@ -1428,11 +1801,21 @@ def process_image_array(
         cfg,
     )
 
+    export_info = {}
     if output_obj_path:
-        out_dir = os.path.dirname(os.path.abspath(output_obj_path))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        engine.export_obj(output_obj_path, vertices, triangles, ps1_w, ps1_h, cfg.depth_scale)
+        vram_atlas = engine.build_ps1_vram_atlas(ps1_tex_rgb, poly_mask, faces, cfg)
+        export_info = engine.export_obj(
+            output_obj_path,
+            vertices,
+            triangles,
+            ps1_w,
+            ps1_h,
+            cfg.depth_scale,
+            poly_mask=poly_mask,
+            depth_map=native_depth,
+            vram_atlas_rgb=vram_atlas,
+            backdrop_rgb=backdrop_rgb if poly_mask is not None else None,
+        )
 
     stats = {
         "native_w": ps1_w,
@@ -1441,6 +1824,8 @@ def process_image_array(
         "triangles": int(len(triangles)),
         "faces_detected": len(faces),
         "scene_mode": cfg.scene_mode,
+        "has_foreground_cutout": poly_mask is not None,
+        **export_info,
     }
     return rendered_rgb, wireframe_rgb, stats
 
@@ -1486,11 +1871,108 @@ def process_image(
     return rendered_rgb
 
 
+def find_blender_executable() -> Optional[str]:
+    """Locates Blender executable on PATH or standard Windows/macOS/Linux installation paths."""
+    import glob
+    import shutil
+
+    which_bl = shutil.which("blender")
+    if which_bl and os.path.exists(which_bl):
+        return which_bl
+
+    win_candidates = sorted(
+        glob.glob(r"C:\Program Files\Blender Foundation\Blender *\blender.exe"),
+        reverse=True,
+    )
+    if win_candidates:
+        return win_candidates[0]
+    return None
+
+
+def copy_ps1_obj_bundle(src_obj_path: str, dst_obj_path: str) -> dict:
+    """
+    Copies a generated PS1 `.obj` along with its companion `.mtl`, `_vram.png`, and `_backdrop.png`,
+    updating internal `mtllib` and `map_Kd` filenames so the exported bundle works anywhere.
+    """
+    import shutil
+
+    src_abs = os.path.abspath(src_obj_path)
+    dst_abs = os.path.abspath(dst_obj_path)
+    if not dst_abs.lower().endswith(".obj"):
+        dst_abs += ".obj"
+    os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+
+    src_stem = os.path.splitext(src_abs)[0]
+    dst_stem = os.path.splitext(dst_abs)[0]
+    src_base = os.path.basename(src_stem)
+    dst_base = os.path.basename(dst_stem)
+
+    src_mtl = f"{src_stem}.mtl"
+    dst_mtl = f"{dst_stem}.mtl"
+    src_tex = f"{src_stem}_vram.png"
+    dst_tex = f"{dst_stem}_vram.png"
+    src_bd = f"{src_stem}_backdrop.png"
+    dst_bd = f"{dst_stem}_backdrop.png"
+
+    with open(src_abs, "r", encoding="utf-8") as f:
+        obj_txt = f.read()
+    obj_txt = obj_txt.replace(f"mtllib {src_base}.mtl", f"mtllib {dst_base}.mtl")
+    with open(dst_abs, "w", encoding="utf-8") as f:
+        f.write(obj_txt)
+
+    if os.path.exists(src_mtl):
+        with open(src_mtl, "r", encoding="utf-8") as mf:
+            mtl_txt = mf.read()
+        mtl_txt = mtl_txt.replace(f"{src_base}_vram.png", f"{dst_base}_vram.png")
+        with open(dst_mtl, "w", encoding="utf-8") as mf:
+            mf.write(mtl_txt)
+
+    if os.path.exists(src_tex) and src_tex != dst_tex:
+        shutil.copy2(src_tex, dst_tex)
+    if os.path.exists(src_bd) and src_bd != dst_bd:
+        shutil.copy2(src_bd, dst_bd)
+
+    return {"obj": dst_abs, "mtl": dst_mtl, "texture": dst_tex}
+
+
+def run_blender_ps1_pipeline(
+    obj_path: str,
+    save_blend_path: Optional[str] = None,
+    open_gui: bool = True,
+    include_backdrop: bool = False,
+) -> str:
+    """Builds a `.blend` PS1 scene (and optionally opens Blender interactively) using `blender_ps1_scene.py`."""
+    import subprocess
+
+    blender_exe = find_blender_executable()
+    if not blender_exe:
+        raise FileNotFoundError("Blender executable not found. Please install Blender from blender.org.")
+
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blender_ps1_scene.py")
+    abs_obj = os.path.abspath(obj_path)
+    if save_blend_path is None:
+        save_blend_path = os.path.splitext(abs_obj)[0] + "_scene.blend"
+    abs_blend = os.path.abspath(save_blend_path)
+
+    cmd = [blender_exe]
+    if not open_gui:
+        cmd.append("-b")
+    cmd.extend(["--python", script_path, "--", "--obj", abs_obj, "--save-blend", abs_blend])
+    if include_backdrop:
+        cmd.append("--backdrop")
+
+    if open_gui:
+        subprocess.Popen(cmd)
+    else:
+        subprocess.run(cmd, check=True)
+    return abs_blend
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Recreate images in authentic PS1 Low-Poly 3D style (CLI or interactive Gradio Web UI)."
+        description="Recreate images in authentic PS1 Low-Poly 3D style (CLI, Desktop, Web UI, or Blender 3D)."
     )
-    parser.add_argument("input", nargs="?", default=None, help="Input image file or folder path (default: foto1.jpg)")
+    parser.add_argument("input", nargs="?", default=None, help="Input image file or folder path (default: foto2.jpg)")
     parser.add_argument("-i", "--input-file", dest="input_flag", default=None, help="Input image file or folder path")
     parser.add_argument("-o", "--output", default=None, help="Output PNG file or folder path (default: ps1_render.png)")
     parser.add_argument(
@@ -1514,7 +1996,9 @@ def main():
     parser.add_argument("--face-preserve", type=float, default=None, help="Face preservation weight 0.0..1.0 (default 0.96)")
     parser.add_argument("--yaw", type=float, default=None, help="3D camera yaw angle in degrees (default ~1.2)")
     parser.add_argument("--no-scanlines", action="store_true", help="Disable CRT scanline effect")
-    parser.add_argument("--obj", default=None, help="Optional path to export .obj 3D mesh")
+    parser.add_argument("--obj", default=None, help="Optional path to export volumetric .obj + .mtl + _vram.png 3D mesh")
+    parser.add_argument("--blend", default=None, help="Optional path to save a configured Blender PS1 .blend scene headlessly")
+    parser.add_argument("--blender", action="store_true", help="Launch Blender interactively with the reconstructed PS1 3D character")
     parser.add_argument("--gui", action="store_true", help="Launch the interactive Gradio Web UI")
     parser.add_argument("--port", type=int, default=7860, help="Port for Gradio Web UI when using --gui")
 
@@ -1549,7 +2033,7 @@ def main():
         cfg.scanlines = False
 
     engine = PS13DEngine()
-    input_path = args.input_flag or args.input or "foto1.jpg"
+    input_path = args.input_flag or args.input or "foto2.jpg"
 
     if os.path.isdir(input_path):
         out_folder = args.output or os.path.join(input_path, "ps1_outputs")
@@ -1567,9 +2051,19 @@ def main():
     else:
         out_png = args.output or "ps1_render.png"
         obj_path = args.obj
-        if obj_path is None and input_path == "foto1.jpg" and args.output is None:
+        if obj_path is None and (args.blender or args.blend):
+            stem = os.path.splitext(os.path.abspath(out_png))[0]
+            obj_path = f"{stem}.obj"
+        elif obj_path is None and input_path in ("foto1.jpg", "foto2.jpg") and args.output is None:
             obj_path = "ps1_character.obj"
         process_image(input_path, out_png, output_obj_path=obj_path, config=cfg, engine=engine)
+        if obj_path and (args.blender or args.blend):
+            blend_out = run_blender_ps1_pipeline(
+                obj_path=obj_path,
+                save_blend_path=args.blend,
+                open_gui=bool(args.blender),
+            )
+            print(f"[4/4] Blender PS1 3D scene ready: '{blend_out}'")
 
 
 if __name__ == "__main__":
